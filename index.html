@@ -1,0 +1,950 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <title>テニススコア記録 (ダブルス)</title>
+  
+  <script src="https://unpkg.com/react@18/umd/react.production.min.js" crossorigin></script>
+  <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js" crossorigin></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&display=swap" rel="stylesheet">
+  
+  <style>
+    body { 
+      font-family: 'Inter', sans-serif; 
+      -webkit-tap-highlight-color: transparent;
+    }
+    ::-webkit-scrollbar { width: 6px; height: 6px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+    ::-webkit-scrollbar-thumb { background: #cbd5e1; border-radius: 4px; }
+    ::-webkit-scrollbar-thumb:hover { background: #94a3b8; }
+    html { scroll-behavior: smooth; }
+  </style>
+</head>
+<body class="bg-gray-100 text-gray-800">
+  <div id="root"></div>
+
+  <script type="text/babel">
+    const { useState, useEffect, useRef, useMemo } = React;
+
+    // 1つのポイントのデータ構造 (ダブルス用にactorを拡張: P1~P4)
+    const initialPoint = {
+      firstFault: false,
+      action: '',        // SA, DF, F, B, V, S, f, b, v, s, unknown
+      actor: null,       // 'P1', 'P2' (Team A), 'P3', 'P4' (Team B)
+      winner: null,      // 1 or 2 (1: Team A, 2: Team B)
+      errorReason: '',   
+      errorTiming: '',   
+    };
+
+    // 新しい行（1ゲーム分）を生成する関数
+    const createNewRow = () => ({
+      points: Array(10).fill(null).map(() => ({ ...initialPoint })),
+    });
+
+    // プレイヤーの所属チームを取得するユーティリティ
+    const getTeam = (p) => (p === 'P1' || p === 'P2') ? 1 : (p === 'P3' || p === 'P4' ? 2 : null);
+    
+    // パートナーを取得するユーティリティ
+    const getPartner = (p) => {
+      if (p === 'P1') return 'P2';
+      if (p === 'P2') return 'P1';
+      if (p === 'P3') return 'P4';
+      if (p === 'P4') return 'P3';
+      return null;
+    };
+
+    function TennisScoreApp() {
+      // 試合情報（4人分）
+      const [matchInfo, setMatchInfo] = useState({
+        tournament: '', date: '',
+        player1: '', player1Affiliation: '',
+        player2: '', player2Affiliation: '',
+        player3: '', player3Affiliation: '',
+        player4: '', player4Affiliation: '',
+      });
+
+      // 記録シートの行（ゲーム）データ
+      const [rows, setRows] = useState([createNewRow()]);
+      const [currentRowIndex, setCurrentRowIndex] = useState(0);
+      const [currentColIndex, setCurrentColIndex] = useState(0);
+      
+      // 入力対象の選手（P1〜P4）
+      const [inputTarget, setInputTarget] = useState('P1');
+      const [lastEditPos, setLastEditPos] = useState(null);
+      const [showAnalysis, setShowAnalysis] = useState(false);
+
+      // 初期スコアとサーバー状態
+      const [initialScore, setInitialScore] = useState({ player1: 0, player2: 0 }); // チーム1, チーム2のスコア
+      const [gameServers, setGameServers] = useState({}); // { 行インデックス: 'P1'|'P2'|'P3'|'P4' }
+      
+      // UI制御用ステート
+      const [showInitModal, setShowInitModal] = useState(false);
+      const [initModalData, setInitModalData] = useState({ score1: 0, score2: 0, server: 'P1' });
+      const [isPanelOpen, setIsPanelOpen] = useState(true);
+      const [isCapturing, setIsCapturing] = useState(false);
+
+      const sheetRef = useRef(null);
+      const analysisRef = useRef(null);
+
+      // アクティブセルへのオートスクロール
+      useEffect(() => {
+        if (!isCapturing && isPanelOpen && !showAnalysis) {
+          const activeCellId = `cell-${currentRowIndex}-${currentColIndex}`;
+          const activeCell = document.getElementById(activeCellId);
+          if (activeCell) {
+            activeCell.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'nearest' });
+          }
+        }
+      }, [currentRowIndex, currentColIndex, isCapturing, isPanelOpen, showAnalysis]);
+
+      // html2canvasライブラリの動的読み込み
+      const loadHtml2Canvas = () => {
+        return new Promise((resolve) => {
+          if (window.html2canvas) return resolve(window.html2canvas);
+          const script = document.createElement('script');
+          script.src = "https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js";
+          script.onload = () => resolve(window.html2canvas);
+          document.body.appendChild(script);
+        });
+      };
+
+      // 記録シートや分析画面の画像保存処理
+      const downloadImage = async (ref, filename) => {
+        let wasOpen = false;
+        try {
+          setIsCapturing(true);
+          // 画面外の要素も正しくキャプチャできるようにパネルを一時的に閉じる
+          if (ref === sheetRef && isPanelOpen) {
+            wasOpen = true;
+            setIsPanelOpen(false);
+          }
+          await new Promise(resolve => setTimeout(resolve, 500));
+          const html2canvas = await loadHtml2Canvas();
+          if (!ref.current || !html2canvas) return;
+          
+          const targetEl = ref.current;
+          const scrollWidth = targetEl.scrollWidth;
+          const scrollHeight = targetEl.scrollHeight;
+
+          const canvas = await html2canvas(targetEl, { 
+            scale: 2, 
+            backgroundColor: '#ffffff',
+            width: scrollWidth,
+            height: scrollHeight,
+            windowWidth: scrollWidth
+          });
+          const image = canvas.toDataURL("image/png");
+          const link = document.createElement('a');
+          link.href = image;
+          link.download = filename;
+          link.click();
+        } catch (error) {
+          console.error("画像の保存に失敗しました", error);
+        } finally {
+          if (wasOpen) setIsPanelOpen(true);
+          setIsCapturing(false);
+        }
+      };
+
+      // スコア計算・勝敗判定・ダブルスサーバー推測ロジック
+      const gameData = useMemo(() => {
+        let currentGames1 = initialScore.player1;
+        let currentGames2 = initialScore.player2;
+        
+        let rowScores = [];
+        let cellFinish = {};
+        let cellServersMap = {};
+
+        // サーバー推測のための状態
+        let lastT1Server = 'P2'; // 初期状態の逆にすることで、初回未設定時は P1 が選ばれる
+        let lastT2Server = 'P4';
+        let lastTeam = null;
+
+        let r = 0;
+        while (r < rows.length) {
+            const isTiebreak = currentGames1 === 6 && currentGames2 === 6;
+            const startScore1 = currentGames1;
+            const startScore2 = currentGames2;
+            
+            // 各ゲームのサーバーを決定
+            let baseServer = gameServers[r];
+            if (baseServer) {
+                const team = getTeam(baseServer);
+                if (team === 1) lastT1Server = baseServer;
+                else lastT2Server = baseServer;
+                lastTeam = team;
+            } else {
+                let currentTeam;
+                if (r === 0) {
+                     currentTeam = 1; 
+                } else {
+                     currentTeam = lastTeam === 1 ? 2 : 1;
+                }
+                
+                if (currentTeam === 1) {
+                    baseServer = getPartner(lastT1Server);
+                    lastT1Server = baseServer;
+                } else {
+                    baseServer = getPartner(lastT2Server);
+                    lastT2Server = baseServer;
+                }
+                lastTeam = currentTeam;
+            }
+
+            // タイブレーク時のサーバーローテーション配列生成 (4人で順番に回る)
+            let tbRotation = [];
+            if (getTeam(baseServer) === 1) {
+                const nextT2 = getPartner(lastT2Server);
+                tbRotation = [ baseServer, nextT2, getPartner(baseServer), getPartner(nextT2) ];
+            } else {
+                const nextT1 = getPartner(lastT1Server);
+                tbRotation = [ baseServer, nextT1, getPartner(baseServer), getPartner(nextT1) ];
+            }
+
+            let pts1 = 0;
+            let pts2 = 0;
+            let totalPtsInGame = 0;
+            let isFinished = false;
+
+            while (r < rows.length && !isFinished) {
+                const row = rows[r];
+                rowScores[r] = { player1: startScore1, player2: startScore2, isTiebreak };
+                cellFinish[r] = {};
+                cellServersMap[r] = {};
+
+                for (let c = 0; c < row.points.length; c++) {
+                    const p = row.points[c];
+                    
+                    // セルごとのサーバー計算
+                    if (!isTiebreak) {
+                        cellServersMap[r][c] = baseServer;
+                    } else {
+                        if (totalPtsInGame === 0) {
+                            cellServersMap[r][c] = tbRotation[0];
+                        } else {
+                            const cycle = Math.floor((totalPtsInGame - 1) / 2) + 1;
+                            cellServersMap[r][c] = tbRotation[cycle % 4];
+                        }
+                    }
+
+                    if (p.winner === 1) pts1++;
+                    if (p.winner === 2) pts2++;
+                    
+                    if (p.winner !== null) {
+                        totalPtsInGame++;
+                        // ゲームの終了判定
+                        if (isTiebreak) {
+                            if (pts1 >= 7 && pts1 - pts2 >= 2) isFinished = true;
+                            else if (pts2 >= 7 && pts2 - pts1 >= 2) isFinished = true;
+                        } else {
+                            if (pts1 >= 4 && pts1 - pts2 >= 2) isFinished = true;
+                            else if (pts2 >= 4 && pts2 - pts1 >= 2) isFinished = true;
+                        }
+                    }
+
+                    if (isFinished) {
+                        cellFinish[r][c] = true;
+                        if (pts1 > pts2) currentGames1++; else currentGames2++;
+                        break;
+                    }
+                }
+                r++;
+            }
+        }
+        return { rowScores, cellFinish, cellServers: cellServersMap };
+      }, [rows, initialScore, gameServers]);
+
+      // 1stフォルトの記録
+      const handleFirstFault = () => {
+        if (!gameServers[currentRowIndex]) {
+          setGameServers(prev => ({ ...prev, [currentRowIndex]: inputTarget }));
+        }
+        setRows(prevRows => {
+          const newRows = prevRows.map((r, rIdx) => {
+              if (rIdx === currentRowIndex) return { ...r, points: r.points.map((p, cIdx) => cIdx === currentColIndex ? { ...p, firstFault: !p.firstFault } : p) };
+              return r;
+          });
+          return newRows;
+        });
+      };
+
+      // プレー内容の記録（ウィナー、エラーなど）
+      const handleAction = (actionType) => {
+        let isGameFinishedAtCurrentCell = false;
+
+        setRows(prevRows => {
+          const newRows = prevRows.map((r, rIdx) => {
+              if (rIdx === currentRowIndex) {
+                  return { ...r, points: r.points.map((p, cIdx) => cIdx === currentColIndex ? { ...p } : p) };
+              }
+              return r;
+          });
+          
+          const point = newRows[currentRowIndex].points[currentColIndex];
+          point.action = actionType;
+          point.actor = inputTarget;
+          if (actionType === 'DF') point.firstFault = true;
+
+          const actorTeam = getTeam(inputTarget);
+          const opponentTeam = actorTeam === 1 ? 2 : 1;
+
+          // 勝者の判定
+          if (['SA', 'F', 'B', 'V', 'S', 'unknown'].includes(actionType)) point.winner = actorTeam;
+          else if (['DF', 'f', 'b', 'v', 's'].includes(actionType)) point.winner = opponentTeam;
+          
+          // 勝敗の再計算（オートスクロールと次ゲームへの移行用）
+          let currentGames1 = initialScore.player1;
+          let currentGames2 = initialScore.player2;
+          let r = 0;
+          while (r < newRows.length) {
+              const isTiebreak = currentGames1 === 6 && currentGames2 === 6;
+              let pts1 = 0;
+              let pts2 = 0;
+              let finished = false;
+              while (r < newRows.length && !finished) {
+                  const row = newRows[r];
+                  for (let c = 0; c < row.points.length; c++) {
+                      const p = row.points[c];
+                      if (p.winner === 1) pts1++;
+                      if (p.winner === 2) pts2++;
+
+                      if (p.winner !== null) {
+                          if (isTiebreak) {
+                              if (pts1 >= 7 && pts1 - pts2 >= 2) finished = true;
+                              else if (pts2 >= 7 && pts2 - pts1 >= 2) finished = true;
+                          } else {
+                              if (pts1 >= 4 && pts1 - pts2 >= 2) finished = true;
+                              else if (pts2 >= 4 && pts2 - pts1 >= 2) finished = true;
+                          }
+                      }
+                      if (r === currentRowIndex && c === currentColIndex) isGameFinishedAtCurrentCell = finished;
+                      if (finished) {
+                          if (pts1 > pts2) currentGames1++; else currentGames2++;
+                          break;
+                      }
+                  }
+                  r++;
+              }
+          }
+          return newRows;
+        });
+
+        // サーバーの設定を補完
+        if (['SA', 'DF'].includes(actionType)) {
+          if (!gameServers[currentRowIndex]) setGameServers(prev => ({ ...prev, [currentRowIndex]: inputTarget }));
+        }
+
+        setLastEditPos({ rIndex: currentRowIndex, cIndex: currentColIndex });
+        moveToNextCol(isGameFinishedAtCurrentCell);
+      };
+
+      // セル内容のクリア
+      const handleClearPoint = () => {
+        setRows(prevRows => {
+          const newRows = [...prevRows];
+          newRows[currentRowIndex].points[currentColIndex] = { ...initialPoint };
+          return newRows;
+        });
+        setLastEditPos(null);
+      };
+
+      // エラーの理由やタイミングの追加
+      const handleErrorDetail = (type, value) => {
+        if (!lastEditPos) return;
+        setRows(prevRows => {
+          const newRows = [...prevRows];
+          const point = newRows[lastEditPos.rIndex].points[lastEditPos.cIndex];
+          if (type === 'reason') point.errorReason = point.errorReason === value ? '' : value;
+          if (type === 'timing') point.errorTiming = point.errorTiming === value ? '' : value;
+          return newRows;
+        });
+      };
+
+      // 次のセル・行への移動ロジック
+      const moveToNextCol = (isFinished) => {
+        setCurrentColIndex(prev => {
+          if (prev < 9) return prev + 1;
+          if (isFinished) return prev; 
+          else { moveToNextRow(); return 0; }
+        });
+      };
+      
+      const moveToNextRow = () => {
+        setRows(prev => {
+          const newRows = [...prev];
+          if (currentRowIndex === newRows.length - 1) newRows.push(createNewRow());
+          return newRows;
+        });
+        setCurrentRowIndex(prev => prev + 1);
+        setCurrentColIndex(0);
+      };
+      
+      const moveToPrevPoint = () => {
+        if (currentColIndex > 0) setCurrentColIndex(prev => prev - 1);
+        else if (currentRowIndex > 0) { setCurrentRowIndex(prev => prev - 1); setCurrentColIndex(9); }
+      };
+
+      // 試合データの集計・分析
+      const calculateStats = () => {
+        const defaultStats = () => ({
+          serve1stTotal: 0, serve1stIn: 0, serve2ndTotal: 0, serve2ndIn: 0,
+          foreErrorTotal: 0, foreErrorDetails: { n: 0, bo: 0, so: 0, other: 0, timing2: 0, timing3: 0 },
+          backErrorTotal: 0, backErrorDetails: { n: 0, bo: 0, so: 0, other: 0, timing2: 0, timing3: 0 },
+          volleyTotal: 0, volleyWinners: 0, smashTotal: 0, smashWinners: 0,
+        });
+        // 4人分のスタッツを初期化
+        const stats = { P1: defaultStats(), P2: defaultStats(), P3: defaultStats(), P4: defaultStats() };
+
+        rows.forEach((row, rIndex) => {
+          row.points.forEach((point, cIndex) => {
+            const cellServer = gameData.cellServers[rIndex]?.[cIndex];
+            const isPlayed = (point.action !== '' && point.action !== 'unknown') || point.firstFault;
+            
+            // サーバーの記録
+            if (isPlayed && cellServer) {
+              stats[cellServer].serve1stTotal++;
+              if (point.firstFault) {
+                stats[cellServer].serve2ndTotal++;
+                if (point.action !== 'DF') stats[cellServer].serve2ndIn++;
+              } else {
+                stats[cellServer].serve1stIn++;
+              }
+            }
+
+            // アクション実行者の記録
+            if (point.actor && point.action) {
+              const actor = point.actor;
+              if (point.action === 'f' || point.action === 'b') {
+                const target = point.action === 'f' ? stats[actor].foreErrorDetails : stats[actor].backErrorDetails;
+                if (point.action === 'f') stats[actor].foreErrorTotal++; else stats[actor].backErrorTotal++;
+                
+                if (point.errorReason === 'n') target.n++;
+                else if (point.errorReason === 'bo') target.bo++;
+                else if (point.errorReason === 'so') target.so++;
+                else target.other++;
+                
+                if (point.errorTiming === '2') target.timing2++;
+                if (point.errorTiming === '3') target.timing3++;
+              }
+              if (point.action === 'V') { stats[actor].volleyTotal++; stats[actor].volleyWinners++; }
+              else if (point.action === 'v') stats[actor].volleyTotal++;
+              else if (point.action === 'S') { stats[actor].smashTotal++; stats[actor].smashWinners++; }
+              else if (point.action === 's') stats[actor].smashTotal++;
+            }
+          });
+        });
+        return stats;
+      };
+
+      const handleStartFromMiddle = () => {
+        setInitialScore({ player1: parseInt(initModalData.score1) || 0, player2: parseInt(initModalData.score2) || 0 });
+        setGameServers({ 0: initModalData.server });
+        setRows([createNewRow()]);
+        setCurrentRowIndex(0); setCurrentColIndex(0); setLastEditPos(null); setShowInitModal(false);
+      };
+
+      // 記録シート内の1マスを描画する処理
+      const renderCellContent = (point, targetTeamNum, rIndex, cIndex) => {
+        if (!point.action && !point.firstFault) return null;
+
+        const isActorThisTeam = point.actor ? getTeam(point.actor) === targetTeamNum : false;
+        const isWinnerThisTeam = point.winner === targetTeamNum;
+        const cellServer = gameData.cellServers[rIndex]?.[cIndex];
+        const isServerThisTeam = cellServer ? getTeam(cellServer) === targetTeamNum : false;
+
+        // エラー理由とタイミングを分かりやすい日本語に変換する関数
+        const getReasonShort = (r) => {
+          if (r === 'n') return 'ネット';
+          if (r === 'bo') return 'Bアウト';
+          if (r === 'so') return 'Sアウト';
+          if (r === 'o') return 'その他';
+          return '';
+        };
+        const getTimingShort = (t) => {
+          // 「球目」を省略し、数字のみ返すように修正
+          if (t === '2') return '2';
+          if (t === '3') return '3';
+          return '';
+        };
+
+        // 相手のエラーによるポイント獲得（丸の色を緑に修正）
+        if (point.action === 'unknown') {
+          if (isWinnerThisTeam) {
+            return (
+              <div className="w-full h-full flex items-center justify-center p-1">
+                 <div className="w-5 h-5 sm:w-6 sm:h-6 bg-green-100 rounded-full border-2 border-green-400 flex items-center justify-center">
+                 </div>
+              </div>
+            );
+          }
+          return null;
+        }
+        
+        // P1とP3は上寄せ、P2とP4は下寄せに配置するための判定
+        const isUpperPos = point.actor === 'P1' || point.actor === 'P3';
+        
+        let alignClass = 'justify-center';
+        if (isActorThisTeam && point.action) {
+           alignClass = isUpperPos ? 'justify-start' : 'justify-end';
+        }
+        
+        return (
+          <div className={`w-full h-full flex flex-col items-center p-0.5 relative overflow-hidden ${alignClass}`}>
+            {/* 1stフォルトの表示（サイズを大きく修正） */}
+            {point.firstFault && isServerThisTeam && (
+               <span className="absolute top-0.5 left-1 text-sm sm:text-base text-gray-700 font-bold opacity-80 z-10 leading-none">\</span>
+            )}
+            
+            {/* 相手のエラーによる丸印表示（色を緑に修正） */}
+            {isWinnerThisTeam && !isActorThisTeam && point.action && (
+              <div className="absolute inset-0 m-auto w-5 h-5 sm:w-6 sm:h-6 bg-green-100 rounded-full border-2 border-green-400 flex items-center justify-center z-0">
+              </div>
+            )}
+
+            {/* 自チームのアクション記録ボックス */}
+            {isActorThisTeam && point.action && (
+              <>
+                <div className={`relative z-10 flex flex-col items-center justify-center w-[95%] h-auto min-h-[60%] sm:min-h-[55%] py-1 ${isWinnerThisTeam ? 'bg-green-200/90 text-green-900 border border-green-400' : 'bg-rose-200/90 text-rose-900 border border-rose-400'} rounded-sm shadow-sm`}>
+                  <div className="flex items-center gap-1">
+                    <span className="font-bold text-xs sm:text-sm leading-none">{point.action}</span>
+                    <span className={`w-2 h-2 sm:w-2.5 sm:h-2.5 rounded-full inline-block shadow-sm ${point.actor === 'P1' ? 'bg-blue-600' : point.actor === 'P2' ? 'bg-sky-500' : point.actor === 'P3' ? 'bg-red-600' : 'bg-orange-500'}`}></span>
+                  </div>
+                </div>
+                
+                {/* エラー内訳をアクション枠の外（上か下）に配置: 白枠を削除し、テキストを結合 */}
+                {(point.errorReason || point.errorTiming) && (
+                  <div className={`absolute ${isUpperPos ? 'bottom-0' : 'top-0'} left-0 w-full flex justify-center z-20 pointer-events-none pb-0.5 pt-0.5`}>
+                    <div className="flex items-center px-1">
+                      <span className="text-[10px] sm:text-[11px] font-bold text-gray-800 whitespace-nowrap leading-none">
+                        {(point.errorReason ? getReasonShort(point.errorReason) : '') + (point.errorTiming ? getTimingShort(point.errorTiming) : '')}
+                      </span>
+                    </div>
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+        );
+      };
+
+      return (
+        <div className="min-h-screen p-0 sm:p-2 md:p-6 pb-24">
+          <div className="max-w-7xl mx-auto bg-white sm:rounded-xl shadow-lg overflow-hidden relative">
+            
+            {/* 画面上部ヘッダー部: 大会・選手情報入力 */}
+            <div className="bg-indigo-600 p-3 sm:p-4 text-white">
+              <div className="flex justify-between items-center mb-3">
+                <h1 className="text-xl sm:text-2xl font-bold flex items-center gap-2">
+                  <span className="text-2xl">🎾</span> ダブルススコア記録
+                </h1>
+                <div className="flex gap-2">
+                  <button onClick={() => setShowInitModal(true)} className="bg-indigo-500 hover:bg-indigo-400 text-xs sm:text-sm px-2 py-1 rounded">途中から開始</button>
+                  <button onClick={() => setShowAnalysis(!showAnalysis)} className="bg-white text-indigo-600 text-xs sm:text-sm px-3 py-1 rounded font-bold shadow hover:bg-indigo-50">
+                    {showAnalysis ? '記録に戻る' : '📊 分析'}
+                  </button>
+                </div>
+              </div>
+              
+              {!showAnalysis && (
+                <div className="flex flex-col sm:flex-row gap-2 sm:gap-4 w-full">
+                  <div className="flex gap-2 w-full">
+                    <input className="w-1/2 bg-indigo-700/50 rounded px-2 py-1 text-sm placeholder-indigo-300 text-white border border-indigo-500 focus:outline-none focus:ring-2 focus:ring-white" placeholder="大会名" value={matchInfo.tournament} onChange={e => setMatchInfo({...matchInfo, tournament: e.target.value})} />
+                    <input className="w-1/2 bg-indigo-700/50 rounded px-2 py-1 text-sm placeholder-indigo-300 text-white border border-indigo-500 focus:outline-none focus:ring-2 focus:ring-white" type="date" value={matchInfo.date} onChange={e => setMatchInfo({...matchInfo, date: e.target.value})} />
+                  </div>
+                  <div className="flex gap-2 w-full text-sm">
+                    {/* Team A 入力 */}
+                    <div className="flex flex-col gap-1 w-1/2">
+                      <div className="flex gap-1 border-l-4 border-blue-500 pl-1">
+                        <input className="w-2/3 bg-indigo-700/50 rounded px-1 py-1 placeholder-indigo-300 text-white focus:outline-none focus:ring-1 focus:ring-white" placeholder="TeamA 選手1 (P1)" value={matchInfo.player1} onChange={e => setMatchInfo({...matchInfo, player1: e.target.value})} />
+                        <input className="w-1/3 bg-indigo-700/50 rounded px-1 py-1 placeholder-indigo-300 text-white focus:outline-none focus:ring-1 focus:ring-white" placeholder="所属" value={matchInfo.player1Affiliation} onChange={e => setMatchInfo({...matchInfo, player1Affiliation: e.target.value})} />
+                      </div>
+                      <div className="flex gap-1 border-l-4 border-sky-400 pl-1">
+                        <input className="w-2/3 bg-indigo-700/50 rounded px-1 py-1 placeholder-indigo-300 text-white focus:outline-none focus:ring-1 focus:ring-white" placeholder="TeamA 選手2 (P2)" value={matchInfo.player2} onChange={e => setMatchInfo({...matchInfo, player2: e.target.value})} />
+                        <input className="w-1/3 bg-indigo-700/50 rounded px-1 py-1 placeholder-indigo-300 text-white focus:outline-none focus:ring-1 focus:ring-white" placeholder="所属" value={matchInfo.player2Affiliation} onChange={e => setMatchInfo({...matchInfo, player2Affiliation: e.target.value})} />
+                      </div>
+                    </div>
+                    {/* Team B 入力 */}
+                    <div className="flex flex-col gap-1 w-1/2">
+                      <div className="flex gap-1 border-l-4 border-red-500 pl-1">
+                        <input className="w-2/3 bg-indigo-700/50 rounded px-1 py-1 placeholder-indigo-300 text-white focus:outline-none focus:ring-1 focus:ring-white" placeholder="TeamB 選手1 (P3)" value={matchInfo.player3} onChange={e => setMatchInfo({...matchInfo, player3: e.target.value})} />
+                        <input className="w-1/3 bg-indigo-700/50 rounded px-1 py-1 placeholder-indigo-300 text-white focus:outline-none focus:ring-1 focus:ring-white" placeholder="所属" value={matchInfo.player3Affiliation} onChange={e => setMatchInfo({...matchInfo, player3Affiliation: e.target.value})} />
+                      </div>
+                      <div className="flex gap-1 border-l-4 border-orange-400 pl-1">
+                        <input className="w-2/3 bg-indigo-700/50 rounded px-1 py-1 placeholder-indigo-300 text-white focus:outline-none focus:ring-1 focus:ring-white" placeholder="TeamB 選手2 (P4)" value={matchInfo.player4} onChange={e => setMatchInfo({...matchInfo, player4: e.target.value})} />
+                        <input className="w-1/3 bg-indigo-700/50 rounded px-1 py-1 placeholder-indigo-300 text-white focus:outline-none focus:ring-1 focus:ring-white" placeholder="所属" value={matchInfo.player4Affiliation} onChange={e => setMatchInfo({...matchInfo, player4Affiliation: e.target.value})} />
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* メインコンテンツ（記録シート・入力パネル or 分析画面） */}
+            {!showAnalysis ? (
+              <div className="p-4 flex flex-col lg:flex-row lg:items-start gap-6 relative">
+                
+                {}
+                {/* 左側：記録シート */}
+                <div className={`transition-all duration-300 ${isCapturing ? 'overflow-visible' : 'overflow-x-auto'} ${isPanelOpen ? 'flex-1 pb-[55vh] lg:pb-4' : 'w-full pb-4'}`}>
+                  <div className="flex justify-between items-end mb-3 border-b pb-2">
+                    <h2 className="text-lg font-bold text-gray-700">記録シート</h2>
+                    <button onClick={() => downloadImage(sheetRef, 'doubles_score.png')} className="bg-indigo-600 hover:bg-indigo-500 text-white px-3 py-1.5 rounded text-sm font-bold shadow transition-colors">
+                      📸 画像保存
+                    </button>
+                  </div>
+                  
+                  {/* シート本体 (画像保存対象領域) */}
+                  <div ref={sheetRef} className={`flex flex-col gap-4 bg-gray-50 p-2 sm:p-4 sm:rounded-lg ${isCapturing ? 'w-max min-w-full' : '-mx-4 sm:mx-0'}`}>
+                    
+                    {/* 記録シート内のヘッダー (選手名表示用) */}
+                    <div className="mb-2 sm:mb-4 px-1 border-b border-gray-200 pb-2">
+                      {(matchInfo.tournament || matchInfo.date) && (
+                        <div className="text-sm font-bold text-gray-700 mb-1">
+                          {matchInfo.tournament} {matchInfo.date}
+                        </div>
+                      )}
+                      <div className="flex flex-col sm:flex-row gap-2 sm:gap-6 text-sm font-bold text-gray-700">
+                        <div className="flex items-center gap-2">
+                          <span className="px-2 py-0.5 bg-blue-100 text-blue-800 border border-blue-300 rounded text-[10px] sm:text-xs">Team A</span>
+                          <span>{matchInfo.player1 || 'P1'} {matchInfo.player1Affiliation && <span className="text-xs font-normal">({matchInfo.player1Affiliation})</span>}</span>
+                          <span className="text-gray-400">/</span>
+                          <span>{matchInfo.player2 || 'P2'} {matchInfo.player2Affiliation && <span className="text-xs font-normal">({matchInfo.player2Affiliation})</span>}</span>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <span className="px-2 py-0.5 bg-red-100 text-red-800 border border-red-300 rounded text-[10px] sm:text-xs">Team B</span>
+                          <span>{matchInfo.player3 || 'P3'} {matchInfo.player3Affiliation && <span className="text-xs font-normal">({matchInfo.player3Affiliation})</span>}</span>
+                          <span className="text-gray-400">/</span>
+                          <span>{matchInfo.player4 || 'P4'} {matchInfo.player4Affiliation && <span className="text-xs font-normal">({matchInfo.player4Affiliation})</span>}</span>
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* ゲームごとの行レンダリング */}
+                    {rows.map((row, rIndex) => (
+                      <div key={rIndex} className="flex border-2 border-gray-800 rounded-lg overflow-hidden bg-white shadow-sm min-w-max">
+                        
+                        {/* 左端：ゲームカウント (行がまたがっても同じゲーム番号を表示する) */}
+                        <div className="flex flex-col justify-center items-center bg-gray-200 w-10 shrink-0 border-r-2 border-gray-800 font-bold text-gray-700">
+                          <span className="text-xs">
+                            G{(gameData.rowScores[rIndex]?.player1 || 0) + (gameData.rowScores[rIndex]?.player2 || 0) + 1}
+                          </span>
+                          <div className="text-sm my-1">
+                            {gameData.rowScores[rIndex]?.player1}-{gameData.rowScores[rIndex]?.player2}
+                          </div>
+                        </div>
+                        
+                        {/* 10ポイント分のグリッド */}
+                        <div className="flex flex-1">
+                          {row.points.map((point, cIndex) => {
+                            const isActiveCell = !isCapturing && rIndex === currentRowIndex && cIndex === currentColIndex;
+                            const cellServer = gameData.cellServers[rIndex]?.[cIndex];
+                            const isServerTeamA = cellServer ? getTeam(cellServer) === 1 : false;
+                            const isServerTeamB = cellServer ? getTeam(cellServer) === 2 : false;
+                            
+                            return (
+                              <div id={`cell-${rIndex}-${cIndex}`} key={cIndex} className={`w-10 sm:w-12 md:flex-1 flex flex-col border-r border-gray-300 last:border-r-0 ${isActiveCell ? 'bg-yellow-50' : ''}`}>
+                                {/* 上段: Team A */}
+                                <div 
+                                  className={`h-[1.5cm] border-b border-gray-300 relative cursor-pointer hover:bg-gray-100 ${isServerTeamA ? 'bg-orange-100/40' : ''} ${isActiveCell && getTeam(inputTarget) === 1 ? 'ring-2 ring-blue-500 ring-inset' : ''} overflow-hidden transition-colors`}
+                                  onClick={() => { setCurrentRowIndex(rIndex); setCurrentColIndex(cIndex); setInputTarget(inputTarget === 'P2' ? 'P2' : 'P1'); }}
+                                >
+                                  {renderCellContent(point, 1, rIndex, cIndex)}
+                                </div>
+                                {/* 下段: Team B */}
+                                <div 
+                                  className={`h-[1.5cm] relative cursor-pointer hover:bg-gray-100 ${isServerTeamB ? 'bg-orange-100/40' : ''} ${isActiveCell && getTeam(inputTarget) === 2 ? 'ring-2 ring-red-500 ring-inset' : ''} overflow-hidden transition-colors`}
+                                  onClick={() => { setCurrentRowIndex(rIndex); setCurrentColIndex(cIndex); setInputTarget(inputTarget === 'P4' ? 'P4' : 'P3'); }}
+                                >
+                                  {renderCellContent(point, 2, rIndex, cIndex)}
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+
+                      </div>
+                    ))}
+                  </div>
+                  
+                  {/* ナビゲーションボタン */}
+                  <div className="mt-4 flex gap-2">
+                    <button onClick={moveToPrevPoint} className="bg-gray-200 hover:bg-gray-300 text-gray-700 px-3 py-2 rounded font-bold shadow text-sm transition-colors">
+                      ← 1つ戻る
+                    </button>
+                    <button onClick={moveToNextRow} className="bg-gray-200 hover:bg-gray-300 text-gray-700 px-3 py-2 rounded font-bold shadow text-sm transition-colors">
+                      ↓ 次のゲーム(改行)
+                    </button>
+                  </div>
+                </div>
+                
+                {}
+                {/* 右側／下部：入力パネル */}
+                <div className={`fixed lg:sticky bottom-0 left-0 w-full lg:w-80 bg-gray-900 lg:bg-white text-white lg:text-gray-800 shadow-[0_-10px_15px_-3px_rgba(0,0,0,0.1)] lg:shadow-none transition-transform duration-300 z-50 ${isPanelOpen ? 'translate-y-0' : 'translate-y-[calc(100%-40px)] lg:translate-y-0'} lg:rounded-xl border lg:border-gray-200`}>
+                  <div className="flex justify-between items-center p-2 lg:hidden bg-gray-800 rounded-t-xl cursor-pointer" onClick={() => setIsPanelOpen(!isPanelOpen)}>
+                    <span className="font-bold text-gray-200">入力パネル</span>
+                    <span className="text-gray-400">{isPanelOpen ? '▼ 閉じる' : '▲ 開く'}</span>
+                  </div>
+                  
+                  <div className="p-3 sm:p-4 max-h-[60vh] lg:max-h-[calc(100vh-200px)] overflow-y-auto">
+                    {/* 対象選手選択タブ */}
+                    <div className="mb-4">
+                      <div className="text-xs font-bold mb-1 text-gray-400 lg:text-gray-500">入力対象選手</div>
+                      <div className="grid grid-cols-2 gap-1 mb-1">
+                        <button onClick={() => setInputTarget('P1')} className={`py-1.5 rounded text-sm font-bold border-b-4 transition-colors ${inputTarget === 'P1' ? 'bg-blue-600 border-blue-800 text-white' : 'bg-gray-700 lg:bg-gray-100 lg:text-gray-600 border-gray-800 lg:border-gray-300 hover:bg-gray-600 lg:hover:bg-gray-200'}`}>
+                          {matchInfo.player1 || 'TeamA-1'}
+                        </button>
+                        <button onClick={() => setInputTarget('P2')} className={`py-1.5 rounded text-sm font-bold border-b-4 transition-colors ${inputTarget === 'P2' ? 'bg-sky-500 border-sky-700 text-white' : 'bg-gray-700 lg:bg-gray-100 lg:text-gray-600 border-gray-800 lg:border-gray-300 hover:bg-gray-600 lg:hover:bg-gray-200'}`}>
+                          {matchInfo.player2 || 'TeamA-2'}
+                        </button>
+                      </div>
+                      <div className="grid grid-cols-2 gap-1">
+                        <button onClick={() => setInputTarget('P3')} className={`py-1.5 rounded text-sm font-bold border-b-4 transition-colors ${inputTarget === 'P3' ? 'bg-red-600 border-red-800 text-white' : 'bg-gray-700 lg:bg-gray-100 lg:text-gray-600 border-gray-800 lg:border-gray-300 hover:bg-gray-600 lg:hover:bg-gray-200'}`}>
+                          {matchInfo.player3 || 'TeamB-1'}
+                        </button>
+                        <button onClick={() => setInputTarget('P4')} className={`py-1.5 rounded text-sm font-bold border-b-4 transition-colors ${inputTarget === 'P4' ? 'bg-orange-500 border-orange-700 text-white' : 'bg-gray-700 lg:bg-gray-100 lg:text-gray-600 border-gray-800 lg:border-gray-300 hover:bg-gray-600 lg:hover:bg-gray-200'}`}>
+                          {matchInfo.player4 || 'TeamB-2'}
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-2 mb-4">
+                      <button onClick={handleFirstFault} className="bg-gray-600 lg:bg-gray-200 hover:bg-gray-500 lg:hover:bg-gray-300 py-2 rounded font-bold shadow text-sm border-b-4 border-gray-800 lg:border-gray-400 transition-colors">1stフォルト</button>
+                      <button onClick={() => handleAction('unknown')} className="bg-gray-700 lg:bg-gray-100 hover:bg-gray-600 lg:hover:bg-gray-200 text-green-400 lg:text-green-600 py-2 rounded font-bold shadow text-sm border-b-4 border-gray-800 lg:border-gray-300 transition-colors">相手のエラー</button>
+                    </div>
+
+                    {/* アクションボタン */}
+                    <div className="mb-4">
+                      <div className="text-xs font-bold mb-2 text-green-400 lg:text-green-600 border-b border-gray-700 lg:border-gray-200 pb-1">ウィナー (WIN)</div>
+                      <div className="grid grid-cols-3 gap-2">
+                        <button onClick={() => handleAction('SA')} className="bg-gray-800 lg:bg-white border-2 border-green-500 py-2 rounded font-bold shadow text-sm hover:bg-gray-700 lg:hover:bg-gray-50 transition-colors">SA<span className="block text-[10px] font-normal">サービス</span></button>
+                        <button onClick={() => handleAction('F')} className="bg-gray-800 lg:bg-white border-2 border-green-500 py-2 rounded font-bold shadow text-sm hover:bg-gray-700 lg:hover:bg-gray-50 transition-colors">F<span className="block text-[10px] font-normal">フォア</span></button>
+                        <button onClick={() => handleAction('B')} className="bg-gray-800 lg:bg-white border-2 border-green-500 py-2 rounded font-bold shadow text-sm hover:bg-gray-700 lg:hover:bg-gray-50 transition-colors">B<span className="block text-[10px] font-normal">バック</span></button>
+                        <button onClick={() => handleAction('V')} className="bg-gray-800 lg:bg-white border-2 border-green-500 py-2 rounded font-bold shadow text-sm hover:bg-gray-700 lg:hover:bg-gray-50 transition-colors">V<span className="block text-[10px] font-normal">ボレー</span></button>
+                        <button onClick={() => handleAction('S')} className="bg-gray-800 lg:bg-white border-2 border-green-500 py-2 rounded font-bold shadow text-sm hover:bg-gray-700 lg:hover:bg-gray-50 transition-colors">S<span className="block text-[10px] font-normal">スマッシュ</span></button>
+                      </div>
+                    </div>
+
+                    <div className="mb-4">
+                      <div className="text-xs font-bold mb-2 text-rose-400 lg:text-rose-600 border-b border-gray-700 lg:border-gray-200 pb-1">エラー (ERROR)</div>
+                      <div className="grid grid-cols-3 gap-2">
+                        <button onClick={() => handleAction('DF')} className="bg-gray-800 lg:bg-white border-2 border-rose-500 py-2 rounded font-bold shadow text-sm hover:bg-gray-700 lg:hover:bg-gray-50 transition-colors">DF<span className="block text-[10px] font-normal">ダブルF</span></button>
+                        <button onClick={() => handleAction('f')} className="bg-gray-800 lg:bg-white border-2 border-rose-500 py-2 rounded font-bold shadow text-sm hover:bg-gray-700 lg:hover:bg-gray-50 transition-colors">f<span className="block text-[10px] font-normal">フォア</span></button>
+                        <button onClick={() => handleAction('b')} className="bg-gray-800 lg:bg-white border-2 border-rose-500 py-2 rounded font-bold shadow text-sm hover:bg-gray-700 lg:hover:bg-gray-50 transition-colors">b<span className="block text-[10px] font-normal">バック</span></button>
+                        <button onClick={() => handleAction('v')} className="bg-gray-800 lg:bg-white border-2 border-rose-500 py-2 rounded font-bold shadow text-sm hover:bg-gray-700 lg:hover:bg-gray-50 transition-colors">v<span className="block text-[10px] font-normal">ボレー</span></button>
+                        <button onClick={() => handleAction('s')} className="bg-gray-800 lg:bg-white border-2 border-rose-500 py-2 rounded font-bold shadow text-sm hover:bg-gray-700 lg:hover:bg-gray-50 transition-colors">s<span className="block text-[10px] font-normal">スマッシュ</span></button>
+                      </div>
+                    </div>
+
+                    {/* 直前の入力に対するエラー詳細付与 */}
+                    <div className="bg-gray-800 lg:bg-gray-100 p-2 lg:p-3 rounded-lg border border-gray-700 lg:border-gray-300">
+                      <div className="text-xs font-bold mb-2 text-gray-300 lg:text-gray-600 flex justify-between items-center">
+                        <span>エラー詳細 (直前の入力に付与)</span>
+                        {lastEditPos && (
+                           <span className="text-[10px] bg-indigo-600 text-white px-1.5 py-0.5 rounded">
+                             編集中: {rows[lastEditPos.rIndex]?.points[lastEditPos.cIndex]?.action || 'なし'}
+                           </span>
+                        )}
+                      </div>
+                      
+                      <div className="mb-2">
+                        <div className="text-[10px] mb-1 text-gray-400 lg:text-gray-500">理由</div>
+                        <div className="grid grid-cols-4 gap-1">
+                          {['n','bo','so','o'].map(r => {
+                            const labels = { 'n':'ネット', 'bo':'Bアウト', 'so':'Sアウト', 'o':'その他' };
+                            const isActive = lastEditPos && rows[lastEditPos.rIndex]?.points[lastEditPos.cIndex]?.errorReason === r;
+                            return (
+                              <button key={r} onClick={() => handleErrorDetail('reason', r)} 
+                                className={`text-[10px] py-1.5 rounded border transition-colors ${isActive ? 'bg-indigo-600 text-white border-indigo-700' : 'bg-gray-700 lg:bg-white text-gray-200 lg:text-gray-700 border-gray-600 lg:border-gray-300 hover:bg-gray-600 lg:hover:bg-gray-50'}`}>
+                                {labels[r]}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                      
+                      <div>
+                        <div className="text-[10px] mb-1 text-gray-400 lg:text-gray-500">タイミング</div>
+                        <div className="grid grid-cols-2 gap-1">
+                          {['2','3'].map(t => {
+                            const labels = { '2':'2球目', '3':'3球目' }; // ボタンの表記はそのまま
+                            const isActive = lastEditPos && rows[lastEditPos.rIndex]?.points[lastEditPos.cIndex]?.errorTiming === t;
+                            return (
+                              <button key={t} onClick={() => handleErrorDetail('timing', t)} 
+                                className={`text-[10px] py-1.5 rounded border transition-colors ${isActive ? 'bg-indigo-600 text-white border-indigo-700' : 'bg-gray-700 lg:bg-white text-gray-200 lg:text-gray-700 border-gray-600 lg:border-gray-300 hover:bg-gray-600 lg:hover:bg-gray-50'}`}>
+                                {labels[t]}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="mt-4 pt-4 border-t border-gray-700 lg:border-gray-200 text-right">
+                      <button onClick={handleClearPoint} className="text-sm text-gray-400 lg:text-gray-500 hover:text-rose-400 lg:hover:text-rose-600 font-bold transition-colors">
+                        ⌫ 現在のマスをクリア
+                      </button>
+                    </div>
+
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <div className="p-4 sm:p-6" ref={analysisRef}>
+                <div className="flex justify-between items-center mb-6">
+                   <h2 className="text-xl sm:text-2xl font-bold text-gray-800 flex items-center gap-2">
+                     <span className="text-2xl">📊</span> 試合スタッツ分析 (ダブルス)
+                   </h2>
+                   <button onClick={() => downloadImage(analysisRef, 'doubles_analysis.png')} className="bg-indigo-600 hover:bg-indigo-500 text-white px-3 py-1.5 rounded text-sm font-bold shadow transition-colors">
+                     📸 画像保存
+                   </button>
+                </div>
+                
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+                  {/* P1, P2 (Team A), P3, P4 (Team B) のスタッツ表示ループ */}
+                  {['P1', 'P2', 'P3', 'P4'].map((pId) => {
+                    const stats = calculateStats();
+                    const pStats = stats[pId];
+                    const pName = matchInfo[`player${pId[1]}`] || `Player ${pId[1]}`;
+                    const teamClass = getTeam(pId) === 1 ? 'border-blue-200 bg-blue-50/30' : 'border-red-200 bg-red-50/30';
+                    const headerClass = getTeam(pId) === 1 ? 'bg-blue-600' : 'bg-red-600';
+
+                    const s1Pct = pStats.serve1stTotal > 0 ? Math.round((pStats.serve1stIn / pStats.serve1stTotal) * 100) : 0;
+                    const s2Pct = pStats.serve2ndTotal > 0 ? Math.round((pStats.serve2ndIn / pStats.serve2ndTotal) * 100) : 0;
+                    
+                    return (
+                      <div key={pId} className={`border ${teamClass} rounded-xl overflow-hidden shadow-sm bg-white`}>
+                        <div className={`${headerClass} text-white font-bold p-3 text-lg flex justify-between items-center`}>
+                          <span>{pName}</span>
+                          <span className="text-xs font-normal opacity-80">{getTeam(pId) === 1 ? 'Team A' : 'Team B'}</span>
+                        </div>
+                        
+                        <div className="p-4 grid gap-6">
+                          {/* サービス */}
+                          <div>
+                            <h3 className="font-bold text-gray-700 border-b pb-1 mb-3 flex items-center gap-2">
+                              <span>🎯</span> サービス
+                            </h3>
+                            <div className="grid grid-cols-2 gap-4">
+                              <div className="bg-gray-50 p-3 rounded-lg border text-center">
+                                <div className="text-sm text-gray-500 font-bold mb-1">1st 確率</div>
+                                <div className="text-2xl font-bold text-gray-800">{s1Pct}<span className="text-sm font-normal text-gray-500">%</span></div>
+                                <div className="text-xs text-gray-400 mt-1">{pStats.serve1stIn} / {pStats.serve1stTotal}</div>
+                              </div>
+                              <div className="bg-gray-50 p-3 rounded-lg border text-center">
+                                <div className="text-sm text-gray-500 font-bold mb-1">2nd 確率</div>
+                                <div className="text-2xl font-bold text-gray-800">{s2Pct}<span className="text-sm font-normal text-gray-500">%</span></div>
+                                <div className="text-xs text-gray-400 mt-1">{pStats.serve2ndIn} / {pStats.serve2ndTotal}</div>
+                              </div>
+                            </div>
+                          </div>
+
+                          {/* ストロークエラー */}
+                          <div>
+                            <h3 className="font-bold text-gray-700 border-b pb-1 mb-3 flex items-center gap-2">
+                              <span>⚠️</span> ストロークエラー
+                            </h3>
+                            <div className="grid grid-cols-2 gap-4">
+                              <div className="bg-rose-50 p-3 rounded-lg border border-rose-100">
+                                <div className="font-bold text-rose-700 mb-2 border-b border-rose-200 pb-1">フォア ({pStats.foreErrorTotal})</div>
+                                <ul className="text-sm space-y-1 text-gray-600">
+                                  <li className="flex justify-between"><span>ネット:</span> <span className="font-bold">{pStats.foreErrorDetails.n}</span></li>
+                                  <li className="flex justify-between"><span>Bアウト:</span> <span className="font-bold">{pStats.foreErrorDetails.bo}</span></li>
+                                  <li className="flex justify-between"><span>Sアウト:</span> <span className="font-bold">{pStats.foreErrorDetails.so}</span></li>
+                                </ul>
+                                <div className="mt-2 pt-2 border-t border-rose-200 text-xs text-gray-500 flex justify-between">
+                                  <span>2球目: {pStats.foreErrorDetails.timing2}</span>
+                                  <span>3球目: {pStats.foreErrorDetails.timing3}</span>
+                                </div>
+                              </div>
+                              <div className="bg-rose-50 p-3 rounded-lg border border-rose-100">
+                                <div className="font-bold text-rose-700 mb-2 border-b border-rose-200 pb-1">バック ({pStats.backErrorTotal})</div>
+                                <ul className="text-sm space-y-1 text-gray-600">
+                                  <li className="flex justify-between"><span>ネット:</span> <span className="font-bold">{pStats.backErrorDetails.n}</span></li>
+                                  <li className="flex justify-between"><span>Bアウト:</span> <span className="font-bold">{pStats.backErrorDetails.bo}</span></li>
+                                  <li className="flex justify-between"><span>Sアウト:</span> <span className="font-bold">{pStats.backErrorDetails.so}</span></li>
+                                </ul>
+                                <div className="mt-2 pt-2 border-t border-rose-200 text-xs text-gray-500 flex justify-between">
+                                  <span>2球目: {pStats.backErrorDetails.timing2}</span>
+                                  <span>3球目: {pStats.backErrorDetails.timing3}</span>
+                                </div>
+                              </div>
+                            </div>
+                          </div>
+                          
+                          {/* ネットプレー */}
+                          <div>
+                            <h3 className="font-bold text-gray-700 border-b pb-1 mb-3 flex items-center gap-2">
+                              <span>⚔️</span> ネットプレー
+                            </h3>
+                            <div className="grid grid-cols-2 gap-4">
+                              <div className="bg-green-50 p-3 rounded-lg border border-green-100 flex justify-between items-center">
+                                <span className="font-bold text-green-800 text-sm">ボレー</span>
+                                <div className="text-right">
+                                  <div className="text-xl font-bold text-green-700">{pStats.volleyWinners} <span className="text-xs font-normal text-gray-500">WIN</span></div>
+                                  <div className="text-[10px] text-gray-500">Total: {pStats.volleyTotal}</div>
+                                </div>
+                              </div>
+                              <div className="bg-green-50 p-3 rounded-lg border border-green-100 flex justify-between items-center">
+                                <span className="font-bold text-green-800 text-sm">スマッシュ</span>
+                                <div className="text-right">
+                                  <div className="text-xl font-bold text-green-700">{pStats.smashWinners} <span className="text-xs font-normal text-gray-500">WIN</span></div>
+                                  <div className="text-[10px] text-gray-500">Total: {pStats.smashTotal}</div>
+                                </div>
+                              </div>
+                            </div>
+                          </div>
+
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </div>
+
+          {}
+          {/* 初期設定モーダル */}
+          {showInitModal && (
+            <div className="fixed inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center z-[100] p-4">
+              <div className="bg-white rounded-xl p-6 w-full max-w-sm shadow-2xl">
+                <h3 className="font-bold text-lg mb-4 text-gray-800">途中から開始</h3>
+                <div className="flex justify-between items-center mb-4 gap-4">
+                  <div className="flex-1">
+                    <label className="block text-xs font-bold text-gray-500 mb-1">Team A ゲーム数</label>
+                    <input type="number" min="0" className="w-full border rounded p-2 text-center text-lg font-bold focus:outline-none focus:ring-2 focus:ring-indigo-500" value={initModalData.score1} onChange={e => setInitModalData({...initModalData, score1: e.target.value})} />
+                  </div>
+                  <span className="text-xl font-bold text-gray-400 mt-4">-</span>
+                  <div className="flex-1">
+                    <label className="block text-xs font-bold text-gray-500 mb-1">Team B ゲーム数</label>
+                    <input type="number" min="0" className="w-full border rounded p-2 text-center text-lg font-bold focus:outline-none focus:ring-2 focus:ring-indigo-500" value={initModalData.score2} onChange={e => setInitModalData({...initModalData, score2: e.target.value})} />
+                  </div>
+                </div>
+                <div className="mb-6">
+                  <label className="block text-xs font-bold text-gray-500 mb-2">最初のサーバー (必須)</label>
+                  <select className="w-full border rounded p-2 focus:outline-none focus:ring-2 focus:ring-indigo-500" value={initModalData.server} onChange={e => setInitModalData({...initModalData, server: e.target.value})}>
+                    <option value="P1">{matchInfo.player1 || 'TeamA-1'}</option>
+                    <option value="P2">{matchInfo.player2 || 'TeamA-2'}</option>
+                    <option value="P3">{matchInfo.player3 || 'TeamB-1'}</option>
+                    <option value="P4">{matchInfo.player4 || 'TeamB-2'}</option>
+                  </select>
+                </div>
+                <div className="flex justify-end gap-2">
+                  <button onClick={() => setShowInitModal(false)} className="px-4 py-2 bg-gray-200 rounded font-bold text-gray-700 hover:bg-gray-300 transition-colors">キャンセル</button>
+                  <button onClick={handleStartFromMiddle} className="px-4 py-2 bg-indigo-600 text-white rounded font-bold shadow hover:bg-indigo-500 transition-colors">設定して開始</button>
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    const root = ReactDOM.createRoot(document.getElementById('root'));
+    root.render(<TennisScoreApp />);
+  </script>
+</body>
+</html>
